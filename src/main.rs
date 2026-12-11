@@ -6,6 +6,7 @@ mod oup;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use clap::{Parser, Subcommand};
 use eyre::Result;
@@ -50,6 +51,14 @@ enum Command {
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
+    /// Send a single prompt directly over OUP WebSocket (useful for connection smoke tests)
+    Send {
+        /// Session ID to open/reuse on octos serve
+        #[arg(long, default_value = "im:cli:test")]
+        session: String,
+        /// Prompt text to send
+        prompt: String,
+    },
 }
 
 #[tokio::main]
@@ -87,6 +96,12 @@ async fn main() -> Result<()> {
         cfg.octos.turn_timeout_secs,
     )?;
 
+    if let Some(Command::Send { session, prompt }) = cli.command {
+        let reply = oup.run_turn(&session, &prompt, None).await?;
+        println!("{reply}");
+        return Ok(());
+    }
+
     let (inbound_tx, inbound_rx) = mpsc::unbounded_channel::<InboundMessage>();
     let bridges = channels::start_enabled(&cfg, inbound_tx).await?;
     if bridges.is_empty() {
@@ -105,6 +120,11 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+struct ChatState {
+    turn_lock: Mutex<()>,
+    epoch: AtomicU64,
+}
+
 async fn run_router(
     mut rx: mpsc::UnboundedReceiver<InboundMessage>,
     bridges: Arc<HashMap<&'static str, Arc<dyn ChannelBridge>>>,
@@ -112,8 +132,8 @@ async fn run_router(
     session_prefix: String,
 ) {
     let dedup = Arc::new(DedupCache::new(2048));
-    // Per-chat serial lock + session epoch (for `/new` session resets).
-    let chat_locks: Arc<Mutex<HashMap<String, Arc<Mutex<u64>>>>> =
+    // Per-chat serial lock + atomic session epoch (so `/approve` never deadlocks on a running turn).
+    let chat_states: Arc<Mutex<HashMap<String, Arc<ChatState>>>> =
         Arc::new(Mutex::new(HashMap::new()));
 
     while let Some(msg) = rx.recv().await {
@@ -127,10 +147,15 @@ async fn run_router(
         };
 
         let chat_key = format!("{}:{}", msg.channel, msg.chat_id);
-        let lock = {
-            let mut map = chat_locks.lock().await;
+        let chat_state = {
+            let mut map = chat_states.lock().await;
             map.entry(chat_key.clone())
-                .or_insert_with(|| Arc::new(Mutex::new(0)))
+                .or_insert_with(|| {
+                    Arc::new(ChatState {
+                        turn_lock: Mutex::new(()),
+                        epoch: AtomicU64::new(0),
+                    })
+                })
                 .clone()
         };
 
@@ -142,12 +167,12 @@ async fn run_router(
                 return;
             }
 
-            // Lightweight IM control commands.
+            // Lightweight IM control commands (non-blocking w.r.t. an in-flight turn waiting on approval).
             if let Some(rest) = text.strip_prefix("/approve ") {
-                let epoch = *lock.lock().await;
+                let epoch = chat_state.epoch.load(Ordering::Relaxed);
                 let session_id = session_id_for(&prefix, &chat_key, epoch);
                 let reply_text = match oup
-                    .respond_approval(&session_id, rest.trim(), "approve")
+                    .respond_approval(&session_id, rest.trim(), "allow_once")
                     .await
                 {
                     Ok(()) => format!("Approved {}", rest.trim()),
@@ -157,7 +182,7 @@ async fn run_router(
                 return;
             }
             if let Some(rest) = text.strip_prefix("/deny ") {
-                let epoch = *lock.lock().await;
+                let epoch = chat_state.epoch.load(Ordering::Relaxed);
                 let session_id = session_id_for(&prefix, &chat_key, epoch);
                 let reply_text = match oup.respond_approval(&session_id, rest.trim(), "deny").await
                 {
@@ -168,14 +193,15 @@ async fn run_router(
                 return;
             }
 
-            let mut epoch_guard = lock.lock().await;
+            let _turn_guard = chat_state.turn_lock.lock().await;
             if text == "/new" || text == "/reset" {
-                *epoch_guard += 1;
+                chat_state.epoch.fetch_add(1, Ordering::Relaxed);
                 send_chunked(bridge.as_ref(), &msg, "Started a fresh Octos session.").await;
                 return;
             }
 
-            let session_id = session_id_for(&prefix, &chat_key, *epoch_guard);
+            let epoch = chat_state.epoch.load(Ordering::Relaxed);
+            let session_id = session_id_for(&prefix, &chat_key, epoch);
             info!(
                 channel = msg.channel,
                 chat = %msg.chat_id,

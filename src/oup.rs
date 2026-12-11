@@ -7,7 +7,6 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use url::Url;
-use uuid::Uuid;
 
 /// Approval prompt surfaced while an Octos OUP turn is running.
 #[derive(Debug, Clone)]
@@ -65,32 +64,71 @@ impl OupClient {
             .await
             .wrap_err_with(|| format!("failed to connect to Octos OUP at {}", self.ws_url))?;
 
-        let turn_id = Uuid::now_v7().to_string();
+        let deadline = tokio::time::Instant::now() + self.turn_timeout;
 
-        // 1. Open/attach session (best-effort; server may auto-create on turn/start).
+        // 1. Open/attach session and wait for canonical session_id before starting the turn.
         let open_req = json!({
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": "1",
             "method": "session/open",
             "params": { "session_id": session_id }
         });
         ws.send(Message::Text(open_req.to_string().into())).await?;
 
-        // 2. Start turn.
+        let mut active_session_id = session_id.to_string();
+        loop {
+            let frame = match tokio::time::timeout_at(deadline, ws.next()).await {
+                Ok(Some(Ok(msg))) => msg,
+                Ok(Some(Err(e))) => bail!("OUP WebSocket error during session/open: {e}"),
+                Ok(None) => bail!("OUP connection closed during session/open"),
+                Err(_) => bail!("session/open timed out"),
+            };
+            match frame {
+                Message::Text(raw) => {
+                    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                        continue;
+                    };
+                    if !matches_rpc_id(&val, "1") {
+                        continue;
+                    }
+                    if let Some(err) = val.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("session/open failed");
+                        bail!("Octos rejected session/open: {msg}");
+                    }
+                    if let Some(sid) = val
+                        .pointer("/result/session/session_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        active_session_id = sid.to_string();
+                    }
+                    break;
+                }
+                Message::Ping(payload) => {
+                    let _ = ws.send(Message::Pong(payload)).await;
+                }
+                Message::Close(_) => bail!("OUP connection closed during session/open"),
+                _ => {}
+            }
+        }
+
+        // 2. Start turn (v3-slim OUP expects plain string `input`; server generates `turn_id`).
         let start_req = json!({
             "jsonrpc": "2.0",
-            "id": 2,
+            "id": "2",
             "method": "turn/start",
             "params": {
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "input": [{ "kind": "text", "text": prompt }]
+                "session_id": active_session_id,
+                "input": prompt
             }
         });
         ws.send(Message::Text(start_req.to_string().into())).await?;
 
+        let mut active_turn_id: Option<String> = None;
         let mut reply = String::new();
-        let deadline = tokio::time::Instant::now() + self.turn_timeout;
 
         loop {
             let next = tokio::time::timeout_at(deadline, ws.next()).await;
@@ -99,7 +137,8 @@ impl OupClient {
                 Ok(Some(Err(e))) => bail!("OUP WebSocket error: {e}"),
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = send_interrupt(&mut ws, session_id, &turn_id).await;
+                    let _ = send_interrupt(&mut ws, &active_session_id, active_turn_id.as_deref())
+                        .await;
                     bail!("turn timed out after {}s", self.turn_timeout.as_secs());
                 }
             };
@@ -110,48 +149,69 @@ impl OupClient {
                         continue;
                     };
 
-                    // Surface JSON-RPC error for our `turn/start` call (id == 2).
-                    if val.get("id").and_then(Value::as_i64) == Some(2)
-                        && let Some(err) = val.get("error")
-                    {
-                        let msg = err
-                            .get("message")
+                    // Handle JSON-RPC response for our `turn/start` call (id == "2").
+                    if matches_rpc_id(&val, "2") {
+                        if let Some(err) = val.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("turn/start failed");
+                            bail!("Octos rejected turn/start: {msg}");
+                        }
+                        if let Some(tid) = val
+                            .pointer("/result/turn_id")
                             .and_then(Value::as_str)
-                            .unwrap_or("turn/start failed");
-                        bail!("Octos rejected turn/start: {msg}");
+                            .filter(|s| !s.is_empty())
+                        {
+                            active_turn_id = Some(tid.to_string());
+                        }
+                        continue;
                     }
 
                     let Some(method) = val.get("method").and_then(Value::as_str) else {
                         continue;
                     };
                     let params = val.get("params").unwrap_or(&Value::Null);
-                    let event_turn = params.get("turn_id").and_then(Value::as_str);
-                    if event_turn.is_some() && event_turn != Some(turn_id.as_str()) {
+                    let event_session = params.get("session_id").and_then(Value::as_str);
+                    if event_session.is_some() && event_session != Some(active_session_id.as_str())
+                    {
                         continue;
                     }
+                    let event_turn = params.get("turn_id").and_then(Value::as_str);
+                    if let (Some(expected), Some(actual)) = (active_turn_id.as_deref(), event_turn)
+                        && actual != expected
+                    {
+                        continue;
+                    }
+                    let payload = params.get("payload").unwrap_or(params);
 
                     match method {
                         "message/delta" => {
-                            if let Some(delta) = params.get("text").and_then(Value::as_str) {
+                            if let Some(delta) = payload
+                                .get("delta")
+                                .or_else(|| payload.get("text"))
+                                .and_then(Value::as_str)
+                            {
                                 reply.push_str(delta);
                             }
                         }
                         "approval/requested" => {
                             if let Some(ref tx) = on_approval {
-                                let approval_id = params
-                                    .get("approval_id")
+                                let approval_id = payload
+                                    .get("request_id")
+                                    .or_else(|| payload.get("approval_id"))
                                     .and_then(Value::as_str)
                                     .unwrap_or_default()
                                     .to_string();
-                                let tool = params
-                                    .get("tool")
-                                    .or_else(|| params.get("tool_name"))
+                                let tool = payload
+                                    .get("tool_name")
+                                    .or_else(|| payload.get("tool"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("tool")
                                     .to_string();
-                                let summary = params
+                                let summary = payload
                                     .get("summary")
-                                    .or_else(|| params.get("reason"))
+                                    .or_else(|| payload.get("reason"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("Approval required")
                                     .to_string();
@@ -164,9 +224,9 @@ impl OupClient {
                         }
                         "turn/completed" => {
                             if reply.trim().is_empty()
-                                && let Some(final_text) = params
+                                && let Some(final_text) = payload
                                     .get("content")
-                                    .or_else(|| params.get("text"))
+                                    .or_else(|| payload.get("text"))
                                     .and_then(Value::as_str)
                             {
                                 reply.push_str(final_text);
@@ -175,9 +235,9 @@ impl OupClient {
                             return Ok(reply);
                         }
                         "turn/error" => {
-                            let msg = params
+                            let msg = payload
                                 .get("message")
-                                .or_else(|| params.get("error"))
+                                .or_else(|| payload.get("error"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("unknown turn error");
                             let _ = ws.close(None).await;
@@ -204,48 +264,67 @@ impl OupClient {
     pub async fn respond_approval(
         &self,
         session_id: &str,
-        approval_id: &str,
+        request_id: &str,
         decision: &str,
     ) -> Result<()> {
         let req = self.build_request()?;
         let (mut ws, _) = tokio_tungstenite::connect_async(req)
             .await
             .wrap_err("failed to connect to Octos OUP for approval")?;
+        let normalized_decision = match decision.trim().to_ascii_lowercase().as_str() {
+            "approve" | "allow" | "allow_once" => "allow_once",
+            "allow_session" | "always" => "allow_session",
+            _ => "deny",
+        };
         let payload = json!({
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": "1",
             "method": "approval/respond",
             "params": {
                 "session_id": session_id,
-                "approval_id": approval_id,
-                "decision": decision
+                "request_id": request_id,
+                "decision": normalized_decision
             }
         });
         ws.send(Message::Text(payload.to_string().into())).await?;
-        if let Ok(Some(Ok(Message::Text(raw)))) =
-            tokio::time::timeout(Duration::from_secs(10), ws.next()).await
-            && let Ok(val) = serde_json::from_str::<Value>(&raw)
-            && let Some(err) = val.get("error")
-        {
-            let msg = err
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("approval/respond failed");
-            bail!("{msg}");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while let Ok(Some(Ok(msg))) = tokio::time::timeout_at(deadline, ws.next()).await {
+            if let Message::Text(raw) = msg
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && matches_rpc_id(&val, "1")
+            {
+                if let Some(err) = val.get("error") {
+                    let msg = err
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("approval/respond failed");
+                    let _ = ws.close(None).await;
+                    bail!("{msg}");
+                }
+                break;
+            }
         }
         let _ = ws.close(None).await;
         Ok(())
     }
 }
 
-async fn send_interrupt<S>(ws: &mut S, session_id: &str, turn_id: &str) -> Result<()>
+fn matches_rpc_id(val: &Value, expected: &str) -> bool {
+    match val.get("id") {
+        Some(Value::String(s)) => s == expected,
+        Some(Value::Number(n)) => n.to_string() == expected,
+        _ => false,
+    }
+}
+
+async fn send_interrupt<S>(ws: &mut S, session_id: &str, turn_id: Option<&str>) -> Result<()>
 where
     S: SinkExt<Message> + Unpin,
     S::Error: std::error::Error + Send + Sync + 'static,
 {
     let payload = json!({
         "jsonrpc": "2.0",
-        "id": 99,
+        "id": "99",
         "method": "turn/interrupt",
         "params": { "session_id": session_id, "turn_id": turn_id }
     });
