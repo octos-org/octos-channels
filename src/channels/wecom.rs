@@ -299,6 +299,9 @@ fn decrypt_message(key: &[u8; 32], encrypted_b64: &str, expected_corp_id: &str) 
     if pad == 0 || pad > 32 || pad > buf.len() {
         bail!("invalid PKCS#7 padding byte: {pad}");
     }
+    if !buf[buf.len() - pad..].iter().all(|&b| b == pad as u8) {
+        bail!("invalid PKCS#7 padding bytes");
+    }
     let unpadded = &buf[..buf.len() - pad];
     if unpadded.len() < 20 {
         bail!("decrypted payload too short");
@@ -398,5 +401,92 @@ mod tests {
     fn sha1_matches_rfc3174_vector() {
         let hex: String = sha1(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, "a9993e364706816aba3e25717850c26c9cd0d89d");
+    }
+
+    #[test]
+    fn verify_signature_accepts_valid_and_rejects_tampered() {
+        let (token, ts, nonce, enc) = ("my_token", "1700000000", "nonce123", "ENCRYPTED_BODY");
+        let mut parts = [token, ts, nonce, enc];
+        parts.sort_unstable();
+        let valid_sig: String = sha1(parts.concat().as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        assert!(verify_signature(token, ts, nonce, enc, &valid_sig));
+        assert!(!verify_signature(
+            token,
+            ts,
+            nonce,
+            enc,
+            "0000000000000000000000000000000000000000"
+        ));
+        assert!(!verify_signature(
+            token,
+            "1700000001",
+            nonce,
+            enc,
+            &valid_sig
+        ));
+        assert!(!verify_signature(token, ts, "other_nonce", enc, &valid_sig));
+        assert!(!verify_signature(
+            token,
+            ts,
+            nonce,
+            "TAMPERED_BODY",
+            &valid_sig
+        ));
+    }
+
+    fn encrypt_wecom_payload(key: &[u8; 32], msg: &str, corp_id: &str) -> String {
+        use cbc::cipher::BlockEncryptMut;
+        let mut plain = Vec::new();
+        plain.extend_from_slice(&[0x42u8; 16]);
+        plain.extend_from_slice(&(msg.len() as u32).to_be_bytes());
+        plain.extend_from_slice(msg.as_bytes());
+        plain.extend_from_slice(corp_id.as_bytes());
+        let rem = plain.len() % 32;
+        let pad = 32 - rem;
+        plain.resize(plain.len() + pad, pad as u8);
+
+        let iv: [u8; 16] = key[..16].try_into().unwrap();
+        let encryptor = cbc::Encryptor::<Aes256>::new(key.into(), &iv.into());
+        let len = plain.len();
+        encryptor
+            .encrypt_padded_mut::<NoPadding>(&mut plain, len)
+            .expect("aligned WeCom buffer");
+        base64::engine::general_purpose::STANDARD.encode(plain)
+    }
+
+    #[test]
+    fn aes_cbc_roundtrip_and_malformed_or_wrong_corp_rejected() {
+        let key = [0x11u8; 32];
+        let corp = "ww1234567890abcdef";
+        let xml = "<xml><MsgType><![CDATA[text]]></MsgType><Content><![CDATA[hi]]></Content></xml>";
+        let cipher_b64 = encrypt_wecom_payload(&key, xml, corp);
+
+        // Valid roundtrip
+        let plain = decrypt_message(&key, &cipher_b64, corp).unwrap();
+        assert_eq!(plain, xml);
+
+        // Wrong CorpID rejected
+        assert!(decrypt_message(&key, &cipher_b64, "ww_wrong_corp").is_err());
+
+        // Malformed base64 rejected
+        assert!(decrypt_message(&key, "%%%not-base64%%%", corp).is_err());
+
+        // Unaligned ciphertext length rejected (not a multiple of 16 bytes)
+        let short_b64 = base64::engine::general_purpose::STANDARD.encode([1u8; 15]);
+        assert!(decrypt_message(&key, &short_b64, corp).is_err());
+
+        // Empty ciphertext rejected
+        assert!(decrypt_message(&key, "", corp).is_err());
+
+        // Wrong key corrupts padding/payload and is rejected
+        let wrong_key = [0x22u8; 32];
+        assert!(decrypt_message(&wrong_key, &cipher_b64, corp).is_err());
+
+        // Invalid encoding_aes_key length rejected
+        assert!(decode_aes_key("too_short").is_err());
     }
 }
