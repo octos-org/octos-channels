@@ -1,0 +1,65 @@
+# Octos server connection (required)
+[octos]
+# HTTP/WS URL of a running `octos serve` instance
+url = "http://127.0.0.1:8080"
+# Optional bearer token if auth is enabled (or set OCTOS_TOKEN env var)
+# token = ""
+# Optional session prefix (sessions become "<prefix>:<channel>:<chat_id>")
+session_prefix = "im"
+# Timeout per agent turn in seconds
+turn_timeout_secs = 300
+
+# Shared webhook listener for push-based channels (Feishu / WeCom)
+[webhook]
+bind = "127.0.0.1:8092"
+
+# Enable ONLY the channels you need. Omit or set enabled = false for the rest.
+
+[telegram]
+enabled = false
+# Or set TELEGRAM_BOT_TOKEN env var
+bot_token = ""
+# Optional allowlist of Telegram user IDs or chat IDs (empty = allow all)
+allow_from = []
+
+[discord]
+enabled = false
+# Or set DISCORD_BOT_TOKEN env var
+bot_token = ""
+# Optional allowlist of Discord channel IDs or user IDs (empty = allow all)
+allow_from = []
+# Only respond in guilds when @mentioned (DMs always respond)
+require_mention_in_guilds = true
+
+[feishu]
+enabled = false
+# "cn" (open.feishu.cn) or "global" (open.larksuite.com)
+region = "cn"
+# Or set FEISHU_APP_ID / FEISHU_APP_SECRET / FEISHU_VERIFICATION_TOKEN
+app_id = ""
+app_secret = ""
+verification_token = ""
+allow_from = []
+
+[wecom]
+enabled = false
+# Or set WECOM_CORP_ID / WECOM_AGENT_ID / WECOM_SECRET / WECOM_TOKEN / WECOM_ENCODING_AES_KEY
+corp_id = ""
+agent_id = 0
+secret = ""
+token = ""
+encoding_aes_key = ""
+# Optional group robot webhook URL (outbound notifications)
+# robot_webhook_url = ""
+allow_from = []
+
+[matrix]
+enabled = false
+# Or set MATRIX_HOMESERVER / MATRIX_ACCESS_TOKEN
+homeserver = "https://matrix.org"
+access_token = ""
+# Auto-join room invites
+auto_join = true
+# Require @bot mention in multi-user rooms (DMs always respond)
+require_mention_in_rooms = true
+allow_from = []
