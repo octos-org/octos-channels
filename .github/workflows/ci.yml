@@ -7,7 +7,7 @@ on:
 
 jobs:
   check:
-    runs-on: ${{ (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && 'octos-linux' || 'ubuntu-latest' }}
+    runs-on: octos-linux
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
